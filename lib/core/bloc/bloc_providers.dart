@@ -7,6 +7,7 @@ import '../navigation/presentation/cubit/navigation_cubit.dart';
 import '../navigation/presentation/widgets/app_router.dart';
 import '../navigation/data/constants/navigation_constants.dart';
 import '../../features/game/presentation/cubit/game_cubit.dart';
+import '../../features/profile/presentation/cubit/user_cubit.dart';
 
 final GetIt getIt = GetIt.instance;
 
@@ -17,6 +18,7 @@ class BlocProviders {
     _registerTalker();
     _registerNavigationCubit();
     _registerGameCubit();
+    _registerUserCubit();
   }
 
   static void _registerTalker() {
@@ -34,6 +36,10 @@ class BlocProviders {
 
   static void _registerGameCubit() {
     getIt.registerFactory<GameCubit>(() => GameCubit());
+  }
+
+  static void _registerUserCubit() {
+    getIt.registerLazySingleton<UserCubit>(() => UserCubit());
   }
 
   static Widget wrapWithProviders({
@@ -61,6 +67,7 @@ class BlocProviders {
               getIt<NavigationCubit>(param1: currentLocation, param2: isDark),
         ),
         BlocProvider<GameCubit>(create: (_) => getIt<GameCubit>()),
+        BlocProvider<UserCubit>(create: (_) => getIt<UserCubit>()),
       ],
       child: child,
     );

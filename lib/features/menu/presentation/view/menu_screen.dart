@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../../core/constants/menu_constants.dart';
 import '../../../../core/constants/image_source.dart';
 import '../../../../core/navigation/data/constants/navigation_constants.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_fonts.dart';
+import '../../../profile/presentation/cubit/user_cubit.dart';
+import '../../../profile/presentation/cubit/user_state.dart';
 
 class MenuScreen extends StatelessWidget {
   const MenuScreen({super.key});
@@ -44,6 +47,84 @@ class MenuScreen extends StatelessWidget {
                   ),
                 ),
               ),
+              // User nickname and profile button at top
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: BlocBuilder<UserCubit, UserState>(
+                    builder: (context, userState) {
+                      return Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.dialogBackgroundDark
+                                    .withOpacity(0.6),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: AppColors.primaryColor.withOpacity(0.3),
+                                  width: 1,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.person_rounded,
+                                    color: AppColors.primaryColor,
+                                    size: 20,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      userState.displayName,
+                                      style: AppFonts.bodyMedium.copyWith(
+                                        color: AppColors.whiteColor,
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Container(
+                            decoration: BoxDecoration(
+                              color: AppColors.primaryColor.withOpacity(0.2),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: AppColors.primaryColor.withOpacity(0.5),
+                                width: 2,
+                              ),
+                            ),
+                            child: IconButton(
+                              icon: const Icon(
+                                Icons.account_circle_rounded,
+                                color: AppColors.primaryColor,
+                                size: 28,
+                              ),
+                              onPressed: () {
+                                context.push(NavigationConstants.profile);
+                              },
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ),
               // Main content
               Padding(
                 padding: const EdgeInsets.symmetric(
@@ -51,7 +132,7 @@ class MenuScreen extends StatelessWidget {
                 ),
                 child: Column(
                   children: [
-                    const SizedBox(height: 60),
+                    const SizedBox(height: 80),
                     // Airplane icon
                     Container(
                       width: 120,
@@ -127,7 +208,7 @@ class MenuScreen extends StatelessWidget {
                         color: Colors.transparent,
                         child: InkWell(
                           onTap: () {
-                            context.go(NavigationConstants.game);
+                            context.go(NavigationConstants.modeSelection);
                           },
                           borderRadius: BorderRadius.circular(
                             MenuConstants.buttonBorderRadius,

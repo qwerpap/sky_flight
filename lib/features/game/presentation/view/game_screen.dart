@@ -4,7 +4,15 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:go_router/go_router.dart';
 import '../../../../core/navigation/data/constants/navigation_constants.dart';
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/services/progress_service.dart';
+import '../../../../core/services/logger_service.dart';
+import '../../../../core/services/user_service.dart';
 import '../../domain/models/obstacle.dart';
+import '../../domain/models/game_mode.dart';
+import '../../domain/models/game_settings.dart';
+import '../../data/repositories/level_repository.dart';
+import '../../../profile/presentation/cubit/user_cubit.dart';
+import '../../../profile/presentation/cubit/user_state.dart';
 import '../cubit/game_cubit.dart';
 import '../cubit/game_state.dart';
 import '../widgets/airplane_widget.dart';
@@ -25,6 +33,7 @@ class GameScreen extends StatefulWidget {
 class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   Ticker? _ticker;
   GameCubit? _gameCubit;
+  bool _isGameOverDialogShown = false;
 
   @override
   void didChangeDependencies() {
@@ -35,9 +44,30 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _gameCubit?.startGame();
-      _startGameUpdate();
+    _isGameOverDialogShown = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // Check if user exists before starting game
+      final hasUser = await UserService.hasUser();
+      if (!hasUser || !mounted) {
+        if (mounted) {
+          context.go(NavigationConstants.onboarding);
+        }
+        return;
+      }
+
+      // Update last played at
+      context.read<UserCubit>().updateLastPlayedAt();
+
+      final cubit = _gameCubit;
+      if (cubit != null) {
+        // Set default classic mode if no settings
+        if (cubit.state.settings == null) {
+          final defaultSettings = GameSettings(mode: GameMode.classic);
+          cubit.setGameSettings(defaultSettings);
+        }
+        cubit.startGame();
+        _startGameUpdate();
+      }
     });
   }
 
@@ -57,6 +87,8 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    LoggerService.debug('GameScreen: Disposing, resetting dialog flag');
+    _isGameOverDialogShown = false;
     _ticker?.dispose();
     _gameCubit?.stopGame();
     super.dispose();
@@ -111,30 +143,95 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   }
 
   void _handleRestart() {
+    LoggerService.debug('GameScreen: Restarting game, resetting dialog flag');
+    _isGameOverDialogShown = false;
     _gameCubit?.restartGame();
     _startGameUpdate();
   }
 
-  void _showGameOverDialog() {
+  Future<void> _showGameOverDialog() async {
     if (!mounted) return;
+    
+    // Protect against duplicate dialog showing
+    if (_isGameOverDialogShown) {
+      LoggerService.debug('GameScreen: Dialog already shown, skipping');
+      return;
+    }
+
     final cubit = _gameCubit;
     if (cubit == null) return;
     final state = cubit.state;
 
+    LoggerService.debug('GameScreen: Attempt to show Game Over dialog');
+    _isGameOverDialogShown = true;
+
+    int? bestScore;
+    if (state.settings != null && state.currentLevel != null) {
+      bestScore = await ProgressService.getBestScore(
+        state.settings!.mode,
+        levelId: state.currentLevel!.id,
+      );
+    } else if (state.settings != null &&
+        state.settings!.mode == GameMode.classic) {
+      bestScore = await ProgressService.getBestScore(GameMode.classic);
+    }
+
+    if (!mounted) {
+      LoggerService.debug('GameScreen: Widget not mounted after async, resetting flag');
+      _isGameOverDialogShown = false;
+      return;
+    }
+
+    LoggerService.debug('GameScreen: Showing Game Over dialog');
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (_) => GameOverDialogWidget(
         score: state.score,
+        bestScore: bestScore,
+        isLevelCompleted: state.isLevelCompleted,
+        mode: state.settings?.mode,
+        currentLevelId: state.currentLevel?.id,
         onRestart: () {
           if (mounted) _handleRestart();
         },
         onMenu: () {
-          if (mounted) {
-            cubit.stopGame();
-            context.go(NavigationConstants.menu);
+          LoggerService.debug('GameScreen: onMenu callback called');
+          if (!mounted) {
+            LoggerService.debug('GameScreen: Widget not mounted, skipping navigation');
+            return;
           }
+          // Keep flag set to prevent BlocListener from showing dialog again
+          // Flag will be reset when widget is disposed or game restarts
+          LoggerService.debug('GameScreen: Keeping dialog flag set to prevent re-show');
+          // Stop game first (this may trigger listener, but flag is still set)
+          LoggerService.debug('GameScreen: Stopping game');
+          cubit.stopGame();
+          // Navigate immediately after stopping game
+          LoggerService.debug('GameScreen: Navigating to menu');
+          context.go(NavigationConstants.menu);
         },
+        onNextLevel: state.isLevelCompleted &&
+                state.currentLevel != null &&
+                state.settings?.mode == GameMode.levels
+            ? () {
+                if (!mounted) return;
+                LoggerService.debug('GameScreen: Resetting dialog flag for next level');
+                _isGameOverDialogShown = false;
+                final nextLevelId = state.currentLevel!.id + 1;
+                final nextLevel =
+                    LevelRepository.getLevelById(nextLevelId);
+                if (nextLevel != null) {
+                  final settings = GameSettings(
+                    mode: GameMode.levels,
+                    level: nextLevel,
+                  );
+                  cubit.setGameSettings(settings);
+                  cubit.startGame();
+                  _startGameUpdate();
+                }
+              }
+            : null,
       ),
     );
   }
@@ -162,10 +259,26 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
     return Scaffold(
       body: BlocListener<GameCubit, GameState>(
         listener: (context, state) {
-          if (!state.isGameOver) return;
+          if (!state.isGameOver) {
+            // Reset flag when game is not over (e.g., after restart)
+            if (_isGameOverDialogShown) {
+              LoggerService.debug('GameScreen: Game not over, resetting dialog flag');
+              _isGameOverDialogShown = false;
+            }
+            return;
+          }
+          // Only show dialog if flag is not set
+          if (_isGameOverDialogShown) {
+            LoggerService.debug('GameScreen: Dialog flag set, skipping show in listener');
+            return;
+          }
           _stopGameUpdate();
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) _showGameOverDialog();
+            if (mounted && !_isGameOverDialogShown) {
+              _showGameOverDialog();
+            } else {
+              LoggerService.debug('GameScreen: Dialog already shown, skipping in postFrameCallback');
+            }
           });
         },
         child: BlocBuilder<GameCubit, GameState>(
@@ -199,6 +312,49 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
                         screenSize.height,
                       ),
                       ScoreWidget(score: state.score),
+                      // User nickname in top left corner
+                      Positioned(
+                        top: 10,
+                        left: 10,
+                        child: BlocBuilder<UserCubit, UserState>(
+                          builder: (context, userState) {
+                            return Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppColors.dialogBackgroundDark
+                                    .withOpacity(0.7),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: AppColors.primaryColor.withOpacity(0.3),
+                                  width: 1,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.person_rounded,
+                                    color: AppColors.primaryColor,
+                                    size: 16,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    userState.displayName,
+                                    style: const TextStyle(
+                                      color: AppColors.whiteColor,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
                       if (!state.isGameOver) ...[
                         PauseButtonWidget(
                           isPaused: state.isPaused,

@@ -4,9 +4,12 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../../core/constants/game_constants.dart';
 import '../../../../core/services/leaderboard_service.dart';
 import '../../../../core/services/logger_service.dart';
+import '../../../../core/services/progress_service.dart';
 import '../../domain/models/obstacle.dart';
+import '../../domain/models/game_settings.dart';
+import '../../domain/models/game_mode.dart';
+import '../../domain/models/obstacle_type.dart';
 import 'game_state.dart';
-
 
 class GameCubit extends Cubit<GameState> {
   GameCubit() : super(const GameState()) {
@@ -21,34 +24,107 @@ class GameCubit extends Cubit<GameState> {
   final Random _random = Random();
   double _nextSpawnInterval = GameConstants.obstacleSpawnInterval;
 
-  void _saveScoreIfNeeded() {
+  double _getGravity() {
+    final level = state.currentLevel;
+    if (level != null) {
+      return GameConstants.gravity * level.gravity;
+    }
+    return GameConstants.gravity;
+  }
+
+  double _getTapImpulse() {
+    final level = state.currentLevel;
+    if (level != null) {
+      return GameConstants.tapImpulse * level.tapImpulse;
+    }
+    return GameConstants.tapImpulse;
+  }
+
+  double _getObstacleSpeed() {
+    final level = state.currentLevel;
+    if (level != null) {
+      return GameConstants.obstacleSpeed * level.obstacleSpeed;
+    }
+    return GameConstants.obstacleSpeed;
+  }
+
+  double _getGapHeight(double screenHeight) {
+    final level = state.currentLevel;
+    double multiplier = 1.0;
+    if (level != null) {
+      multiplier = level.gapHeight;
+    }
+    return GameConstants.obstacleGap * multiplier / screenHeight;
+  }
+
+  double _getObstacleSpawnInterval() {
+    final level = state.currentLevel;
+    if (level == null) {
+      return GameConstants.obstacleSpawnInterval;
+    }
+    // Higher density = shorter interval
+    return GameConstants.obstacleSpawnInterval / level.obstacleDensity;
+  }
+
+  void _saveScoreIfNeeded() async {
     if (!_scoreSaved && state.score > 0) {
-      LeaderboardService.saveScore(state.score);
+      final settings = state.settings;
+      if (settings != null) {
+        if (settings.mode == GameMode.classic) {
+          await ProgressService.saveBestScore(GameMode.classic, state.score);
+          LeaderboardService.saveScore(state.score);
+        } else if (settings.mode == GameMode.challenge) {
+          await ProgressService.saveBestScore(GameMode.challenge, state.score);
+          LeaderboardService.saveScore(state.score);
+        } else if (settings.mode == GameMode.levels && state.currentLevel != null) {
+          await ProgressService.saveBestScore(
+            GameMode.levels,
+            state.score,
+            levelId: state.currentLevel!.id,
+          );
+        }
+      }
       _scoreSaved = true;
     }
   }
 
-  /// Start the game - reset all positions and state
+  void setGameSettings(GameSettings settings) {
+    emit(state.copyWith(
+      settings: settings,
+      currentLevel: settings.level,
+    ));
+  }
+
   void startGame() {
-    LoggerService.info('Game started');
+    final settings = state.settings;
+    if (settings == null) {
+      LoggerService.error('Cannot start game without settings');
+      return;
+    }
+
+    LoggerService.info('Game started with mode: ${settings.mode}');
     _scoreSaved = false;
     _obstacleIdCounter = 0;
     _lastUpdateTime = DateTime.now();
     _lastObstacleSpawnTime = DateTime.now();
     _gameStartTime = DateTime.now();
     _nextSpawnInterval = _calculateNextSpawnInterval();
-    
+
+    final timeRemaining = settings.timeLimit;
+
     emit(
       state.copyWith(
         isPlaying: true,
         isPaused: false,
         isGameOver: false,
+        isLevelCompleted: false,
         airplaneY: GameConstants.airplaneStartY,
         velocityY: 0.0,
         score: 0,
         obstacles: const [],
         gameTime: 0.0,
         backgroundOffset: 0.0,
+        timeRemaining: timeRemaining,
       ),
     );
   }
@@ -88,17 +164,20 @@ class GameCubit extends Cubit<GameState> {
     _lastObstacleSpawnTime = null;
     _gameStartTime = null;
     _saveScoreIfNeeded();
-    emit(state.copyWith(isPlaying: false, isPaused: false, obstacles: []));
+    emit(state.copyWith(
+      isPlaying: false,
+      isPaused: false,
+      obstacles: [],
+      isLevelCompleted: false,
+    ));
   }
 
-  /// Apply upward impulse when player taps the screen
   void onTap() {
     if (!state.isPlaying || state.isPaused || state.isGameOver) return;
 
-    // Apply tap impulse: add upward velocity
-    final newVelocityY = state.velocityY + GameConstants.tapImpulse;
+    final tapImpulse = _getTapImpulse();
+    final newVelocityY = state.velocityY + tapImpulse;
 
-    // Clamp velocity to max upward speed
     final clampedVelocityY = newVelocityY.clamp(
       GameConstants.maxUpwardVelocity,
       GameConstants.maxDownwardVelocity,
@@ -118,8 +197,20 @@ class GameCubit extends Cubit<GameState> {
     emit(state.copyWith(isGameOver: true, isPlaying: false));
   }
 
-  /// Main game update loop - called every frame
-  /// Updates physics, obstacles, collisions, and score
+  void _checkLevelCompletion(int score) {
+    final level = state.currentLevel;
+    if (level != null && score >= level.targetScore) {
+      LoggerService.info('Level ${level.id} completed');
+      _saveScoreIfNeeded();
+      ProgressService.completeLevel(level.id);
+      emit(state.copyWith(
+        isLevelCompleted: true,
+        isGameOver: true,
+        isPlaying: false,
+      ));
+    }
+  }
+
   void updateGame(double screenWidth, double screenHeight) {
     if (!state.isPlaying || state.isPaused || state.isGameOver) return;
 
@@ -130,64 +221,69 @@ class GameCubit extends Cubit<GameState> {
       return;
     }
 
-    // Calculate delta time in seconds for frame-rate independent physics
     final deltaTimeSeconds =
         (now.difference(_lastUpdateTime!).inMicroseconds / 1000000.0);
     _lastUpdateTime = now;
 
-    // Clamp delta time to prevent large jumps (e.g., when app resumes)
     const double maxDeltaTime = 0.1;
     final double dt = deltaTimeSeconds.clamp(0.0, maxDeltaTime);
 
-    // Update game time and score
     final gameTime = _gameStartTime != null
         ? now.difference(_gameStartTime!).inSeconds.toDouble()
         : 0.0;
     final newScore = gameTime.toInt();
 
+    // Check time limit for challenge mode
+    final settings = state.settings;
+    int? timeRemaining;
+    if (settings != null && settings.timeLimit != null) {
+      timeRemaining = (settings.timeLimit! - newScore).clamp(0, settings.timeLimit!);
+      if (timeRemaining == 0) {
+        gameOver();
+        return;
+      }
+    }
+
+    // Check level completion
+    if (settings != null && settings.mode == GameMode.levels) {
+      _checkLevelCompletion(newScore);
+      if (state.isLevelCompleted) {
+        return;
+      }
+    }
+
     // Update airplane physics
-    // Apply gravity: v = v0 + a * t
-    double newVelocityY = state.velocityY + GameConstants.gravity * dt;
-
-    // Apply velocity damping for smoothness (prevents explosive accumulation)
-    // Damping is applied per frame, so we need to account for frame rate
-    // Using exponential damping: v = v * damping^dt, but simplified for 60fps
+    final gravity = _getGravity();
+    double newVelocityY = state.velocityY + gravity * dt;
     newVelocityY *= GameConstants.velocityDamping;
-
-    // Clamp velocity to max limits
     newVelocityY = newVelocityY.clamp(
       GameConstants.maxUpwardVelocity,
       GameConstants.maxDownwardVelocity,
     );
 
-    // Update position: y = y0 + v * t
-    // Convert velocity (px/s) to relative position change (0.0 - 1.0)
     final positionDeltaY = newVelocityY * dt / screenHeight;
     double newAirplaneY = state.airplaneY + positionDeltaY;
-
-    // Clamp airplane position to screen boundaries
     newAirplaneY = newAirplaneY.clamp(
       GameConstants.airplaneMinY,
       GameConstants.airplaneMaxY,
     );
 
-    // If airplane hits top or bottom, stop vertical velocity
     if (newAirplaneY <= GameConstants.airplaneMinY ||
         newAirplaneY >= GameConstants.airplaneMaxY) {
       newVelocityY = 0.0;
-      // Check if hit boundary = game over
       gameOver();
       return;
     }
 
     // Update background scroll offset
-    final backgroundSpeed = GameConstants.obstacleSpeed * dt / screenWidth;
+    final obstacleSpeed = _getObstacleSpeed();
+    final backgroundSpeed = obstacleSpeed * dt / screenWidth;
     final newBackgroundOffset =
         (state.backgroundOffset + backgroundSpeed) % 1.0;
 
-    // Spawn new obstacles with randomized intervals
+    // Spawn new obstacles
     final obstacles = List<Obstacle>.from(state.obstacles);
-    
+
     if (obstacles.isEmpty) {
       _spawnObstacle(obstacles, screenWidth, screenHeight);
       _lastObstacleSpawnTime = now;
@@ -202,25 +298,41 @@ class GameCubit extends Cubit<GameState> {
       }
     }
 
-    // Update obstacles (move from right to left)
-    final obstacleSpeedX = GameConstants.obstacleSpeed * dt / screenWidth;
-    final updatedObstacles = obstacles
-        .map(
-          (obstacle) => Obstacle(
-            id: obstacle.id,
-            x: obstacle.x - obstacleSpeedX,
-            gapCenterY: obstacle.gapCenterY,
-            width: obstacle.width,
-            gapHeight: obstacle.gapHeight,
-          ),
-        )
-        .where(
-          (obstacle) => obstacle.x + obstacle.width > 0,
-        ) // Remove off-screen obstacles
-        .toList();
+    // Update obstacles (move from right to left and handle vertical movement)
+    final obstacleSpeedX = obstacleSpeed * dt / screenWidth;
+    final updatedObstacles = obstacles.map((obstacle) {
+      double newGapCenterY = obstacle.gapCenterY;
 
-    // Check collisions between airplane and obstacles
-    // Use larger hitbox for more forgiving collisions (visual size stays the same)
+      // Handle vertical movement for moving obstacles
+      if (obstacle.type == ObstacleType.verticalMoving &&
+          obstacle.verticalVelocity != 0.0) {
+        final verticalDelta = obstacle.verticalVelocity * dt;
+        newGapCenterY = obstacle.gapCenterY + verticalDelta;
+
+        // Bounce at boundaries
+        final airplaneHitboxHeight =
+            GameConstants.airplaneHitboxHeight / screenHeight;
+        final minY = GameConstants.airplaneMinY + airplaneHitboxHeight / 2;
+        final maxY = GameConstants.airplaneMaxY - airplaneHitboxHeight / 2;
+        final gapHalfHeight = obstacle.gapHeight / 2;
+
+        if (newGapCenterY - gapHalfHeight < minY ||
+            newGapCenterY + gapHalfHeight > maxY) {
+          // Reverse velocity and clamp position
+          newGapCenterY = newGapCenterY.clamp(
+            minY + gapHalfHeight,
+            maxY - gapHalfHeight,
+          );
+        }
+      }
+
+      return obstacle.copyWith(
+        x: obstacle.x - obstacleSpeedX,
+        gapCenterY: newGapCenterY,
+      );
+    }).where((obstacle) => obstacle.x + obstacle.width > 0).toList();
+
+    // Check collisions
     bool collision = false;
     final airplaneScreenX = GameConstants.airplaneX * screenWidth;
     final airplaneScreenY = newAirplaneY * screenHeight;
@@ -233,9 +345,8 @@ class GameCubit extends Cubit<GameState> {
 
     for (final obstacle in updatedObstacles) {
       final obstacleScreenX = obstacle.x * screenWidth;
-      final obstacleWidth = obstacle.width;
+      final obstacleWidth = obstacle.width * screenWidth;
 
-      // Top obstacle (from top of screen to gap top)
       if (obstacle.topObstacleBottomY > 0) {
         final topObstacleRect = Rect.fromLTWH(
           obstacleScreenX,
@@ -249,7 +360,6 @@ class GameCubit extends Cubit<GameState> {
         }
       }
 
-      // Bottom obstacle (from gap bottom to bottom of screen)
       if (obstacle.bottomObstacleTopY < 1.0) {
         final bottomObstacleRect = Rect.fromLTWH(
           obstacleScreenX,
@@ -277,76 +387,96 @@ class GameCubit extends Cubit<GameState> {
         obstacles: updatedObstacles,
         gameTime: gameTime,
         backgroundOffset: newBackgroundOffset,
+        timeRemaining: timeRemaining,
       ),
     );
   }
 
-  /// Spawn a new obstacle pair with a vertical gap
   void _spawnObstacle(
     List<Obstacle> obstacles,
     double screenWidth,
     double screenHeight,
   ) {
-    final gapHeight = GameConstants.obstacleGap / screenHeight;
-    
-    // Calculate airplane hitbox bounds in relative coordinates (0.0 - 1.0)
-    final airplaneHitboxHeight = GameConstants.airplaneHitboxHeight / screenHeight;
+    final level = state.currentLevel;
+    final gapHeight = _getGapHeight(screenHeight);
+
+    final airplaneHitboxHeight =
+        GameConstants.airplaneHitboxHeight / screenHeight;
     final airplaneMinY = GameConstants.airplaneMinY;
     final airplaneMaxY = GameConstants.airplaneMaxY;
-    
-    // Airplane can reach from (minY + hitboxHeight/2) to (maxY - hitboxHeight/2)
-    // to ensure the entire hitbox stays within screen bounds
     final airplaneReachableMinY = airplaneMinY + airplaneHitboxHeight / 2;
     final airplaneReachableMaxY = airplaneMaxY - airplaneHitboxHeight / 2;
-    
-    // Gap must be accessible: 
-    // - Top obstacle bottom edge must be above airplane's minimum reachable position
-    // - Bottom obstacle top edge must be below airplane's maximum reachable position
-    // This ensures the airplane can physically pass through the gap
-    
-    // Calculate valid gap center range
-    // Top obstacle bottom: gapCenterY - gapHeight/2 must be >= airplaneReachableMinY
-    // Bottom obstacle top: gapCenterY + gapHeight/2 must be <= airplaneReachableMaxY
+
     final minGapCenterY = airplaneReachableMinY + gapHeight / 2;
     final maxGapCenterY = airplaneReachableMaxY - gapHeight / 2;
-    
-    // Ensure valid range (gap must fit within reachable area)
+
     if (minGapCenterY >= maxGapCenterY) {
-      // If gap is too large or reachable area too small, center it
       final gapCenterY = (airplaneReachableMinY + airplaneReachableMaxY) / 2;
       final obstacleWidth = GameConstants.obstacleWidth / screenWidth;
-      
+
+      ObstacleType obstacleType = ObstacleType.static;
+      double verticalVelocity = 0.0;
+
+      if (level != null && level.obstacleTypes.isNotEmpty) {
+        obstacleType = level.obstacleTypes[
+            _random.nextInt(level.obstacleTypes.length)];
+
+        if (obstacleType == ObstacleType.verticalMoving) {
+          // Random vertical velocity between -0.3 and 0.3 per second
+          verticalVelocity = (_random.nextDouble() - 0.5) * 0.6;
+        } else if (obstacleType == ObstacleType.narrowPassage) {
+          // Gap height is already reduced by level multiplier
+        }
+      }
+
       final obstacle = Obstacle(
         id: 'obstacle_${_obstacleIdCounter++}',
         x: 1.0,
         gapCenterY: gapCenterY,
         width: obstacleWidth,
         gapHeight: gapHeight,
+        type: obstacleType,
+        verticalVelocity: verticalVelocity,
+        initialGapCenterY: gapCenterY,
       );
-      
+
       obstacles.add(obstacle);
       return;
     }
-    
-    // Random gap center position within valid range
+
     final gapCenterY =
         minGapCenterY + _random.nextDouble() * (maxGapCenterY - minGapCenterY);
-
     final obstacleWidth = GameConstants.obstacleWidth / screenWidth;
+
+    ObstacleType obstacleType = ObstacleType.static;
+    double verticalVelocity = 0.0;
+
+    if (level != null && level.obstacleTypes.isNotEmpty) {
+      obstacleType = level.obstacleTypes[
+          _random.nextInt(level.obstacleTypes.length)];
+
+      if (obstacleType == ObstacleType.verticalMoving) {
+        verticalVelocity = (_random.nextDouble() - 0.5) * 0.6;
+      }
+    }
 
     final obstacle = Obstacle(
       id: 'obstacle_${_obstacleIdCounter++}',
-      x: 1.0, // Start from right edge (off-screen) so obstacles are visible before they approach
+      x: 1.0,
       gapCenterY: gapCenterY,
       width: obstacleWidth,
       gapHeight: gapHeight,
+      type: obstacleType,
+      verticalVelocity: verticalVelocity,
+      initialGapCenterY: gapCenterY,
     );
 
     obstacles.add(obstacle);
   }
 
   double _calculateNextSpawnInterval() {
-    return GameConstants.obstacleSpawnInterval +
+    final baseInterval = _getObstacleSpawnInterval();
+    return baseInterval +
         (_random.nextDouble() * 2 - 1) *
             GameConstants.obstacleSpawnRandomization;
   }
